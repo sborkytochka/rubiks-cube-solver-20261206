@@ -222,7 +222,27 @@ function orientedSliceTable(slice) {
   }
   return table;
 }
-function buildTables(stronger = false) {
+function partitionTable(prop) {
+  const masks = Array.from({length: 256}, (_, i) => i)
+    .filter(mask => mask.toString(2).replace(/0/g, '').length === 4);
+  const ranks = new Int16Array(256);
+  masks.forEach((mask, i) => { ranks[mask] = i; });
+  const groups = new Uint8Array(40320);
+  for (let rank = 0; rank < groups.length; rank++) {
+    let mask = 0;
+    permutationUnrank(rank, 8, 0).forEach((piece, slot) => {
+      if (piece < 4) mask |= 1 << slot;
+    });
+    groups[rank] = ranks[mask];
+  }
+  const table = makeTable(masks.length, restricted, state => move => {
+    let mask = 0;
+    for (let i = 0; i < 8; i++) mask |= ((masks[state] >> move[prop][i]) & 1) << i;
+    return ranks[mask];
+  });
+  return {table, groups};
+}
+function buildTables(stronger = false, partitions = true) {
   const all = notation.map((_, i) => i);
   const twist = orientationTable(2187, 8, 3, 'cp', 'co');
   const flip = orientationTable(2048, 12, 2, 'ep', 'eo');
@@ -235,6 +255,8 @@ function buildTables(stronger = false) {
   const ep = permutationTable(8, 0, 'ep');
   const sp = permutationTable(4, 8, 'ep');
   const orientedSlice = stronger ? orientedSliceTable(slice) : null;
+  const edgeGroups = partitions ? partitionTable('ep') : null;
+  const cornerGroups = partitions ? partitionTable('cp') : null;
   return {
     twist, flip, slice, cp, ep, sp,
     twistSlice: distances(twist, slice, 495, all),
@@ -242,6 +264,10 @@ function buildTables(stronger = false) {
     twistFlip: distances(twist, flip, 2048, all),
     cornerSlice: distances(cp, sp, 24, restricted),
     edgeSlice: distances(ep, sp, 24, restricted),
+    cornerEdgeGroup: partitions ? distances(cp, edgeGroups.table, 70, restricted) : null,
+    edgeCornerGroup: partitions ? distances(ep, cornerGroups.table, 70, restricted) : null,
+    edgeGroup: edgeGroups?.groups,
+    cornerGroup: cornerGroups?.groups,
     twistOrientedSlice: stronger ? distances(twist, orientedSlice, 7920, all) : null,
     sliceOrientation: stronger ? sliceMasks.map(mask =>
       Uint8Array.from({length: 2048}, (_, rank) => {
@@ -287,7 +313,8 @@ function compact(sequence) {
 
 function solve(facelets, tables, options = {}) {
   const {twist, flip, slice, cp, ep, sp, twistSlice, flipSlice, twistFlip,
-    cornerSlice, edgeSlice, twistOrientedSlice, sliceOrientation} = tables;
+    cornerSlice, edgeSlice, twistOrientedSlice, sliceOrientation,
+    cornerEdgeGroup, edgeCornerGroup, edgeGroup, cornerGroup} = tables;
   const phase1 = new Int8Array(24);
   const phase2 = new Int8Array(24);
   const workCube = Array.from({length: 24}, () => ({cp: [], co: [], ep: [], eo: []}));
@@ -304,6 +331,8 @@ function solve(facelets, tables, options = {}) {
   function finish(c, e, s, left, prev, ply) {
     nodes++;
     if (--allowance < 0 || cornerSlice[c*24+s] > left || edgeSlice[e*24+s] > left) return false;
+    if (cornerEdgeGroup && (cornerEdgeGroup[c*70+edgeGroup[e]] > left ||
+        edgeCornerGroup[e*70+cornerGroup[c]] > left)) return false;
     if (left === 0) return c === 0 && e === 0 && s === 0;
     for (const m of (ply ? nextRestricted : nextBoundary)[prev]) {
       phase2[ply] = m;
@@ -319,7 +348,9 @@ function solve(facelets, tables, options = {}) {
     const c = permutationRank(cube.cp);
     const e = permutationRank(cube.ep.slice(0, 8));
     const s = permutationRank(cube.ep.slice(8).map(p => p-8));
-    const lower = Math.max(cornerSlice[c*24+s], edgeSlice[e*24+s]);
+    const lower = Math.max(cornerSlice[c*24+s], edgeSlice[e*24+s],
+      cornerEdgeGroup ? cornerEdgeGroup[c*70+edgeGroup[e]] : 0,
+      edgeCornerGroup ? edgeCornerGroup[e*70+cornerGroup[c]] : 0);
     const upper = best ? best.length - ply - 1 + 2*suffix.length : 18;
     for (let depth = lower; depth <= Math.min(18, upper) && allowance > 0; depth++) {
       if (!finish(c, e, s, depth, prev, 0)) continue;
@@ -334,7 +365,9 @@ function solve(facelets, tables, options = {}) {
   }
   function descend(t, f, s, left, prev, ply) {
     nodes++;
-    if (--allowance < 0 || h1(t,f,s) > left) return;
+    if (--allowance < 0 || flipSlice[f*495+s] > left || twistFlip[t*2048+f] > left) return;
+    if ((twistOrientedSlice ? twistOrientedSlice[t*7920+s*16+sliceOrientation[s][f]] :
+        twistSlice[t*495+s]) > left) return;
     if (left === 0) {
       bridge(ply, prev);
       return;
