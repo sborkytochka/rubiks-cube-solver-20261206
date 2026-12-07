@@ -242,6 +242,46 @@ function partitionTable(prop) {
   });
   return {table, groups};
 }
+// A sphere in the restricted subgroup, storing an exact distance and one
+// descending move per state. Encode all three permutations without loss.
+function restrictedSphere(cp, ep, sp, radius) {
+  const capacity = 1 << 20;
+  const keys = new Float64Array(capacity);
+  const values = new Uint8Array(capacity);
+  const queue = new Float64Array(capacity >>> 1);
+  const pairSize = 40320 * 24;
+  const encode = (c,e,s) => c * pairSize + e * 24 + s;
+  function slot(key) {
+    let h = Math.imul(key | 0, 0x9e3779b1) ^ Math.imul(Math.floor(key / 4294967296), 0x85ebca77);
+    h ^= h >>> 16;
+    let n = h & (capacity - 1);
+    while (keys[n] && keys[n] !== key + 1) n = (n + 1) & (capacity - 1);
+    return n;
+  }
+  keys[0] = 1;
+  values[0] = 1;
+  let length = 1;
+  for (let head = 0; head < length; head++) {
+    const key = queue[head];
+    const depth = values[slot(key)] >>> 4;
+    if (depth === radius) break;
+    const c = Math.floor(key / pairSize);
+    const e = Math.floor(key / 24) % 40320;
+    const s = key % 24;
+    for (let i = 0; i < restricted.length; i++) {
+      const m = restricted[i];
+      const to = encode(cp[18*c+m], ep[18*e+m], sp[18*s+m]);
+      const at = slot(to);
+      if (keys[at]) continue;
+      if (length === queue.length) throw Error('Restricted sphere exceeded its capacity');
+      keys[at] = to + 1;
+      values[at] = ((depth + 1) << 4) | (restricted.indexOf(inverse(m)) + 1);
+      queue[length++] = to;
+    }
+  }
+  const find = (c,e,s) => values[slot(encode(c,e,s))];
+  return {find, radius, length};
+}
 function buildTables(stronger = false, partitions = true) {
   const all = notation.map((_, i) => i);
   const twist = orientationTable(2187, 8, 3, 'cp', 'co');
@@ -266,6 +306,7 @@ function buildTables(stronger = false, partitions = true) {
     edgeSlice: distances(ep, sp, 24, restricted),
     cornerEdgeGroup: partitions ? distances(cp, edgeGroups.table, 70, restricted) : null,
     edgeCornerGroup: partitions ? distances(ep, cornerGroups.table, 70, restricted) : null,
+    sphere: restrictedSphere(cp, ep, sp, 6),
     edgeGroup: edgeGroups?.groups,
     cornerGroup: cornerGroups?.groups,
     twistOrientedSlice: stronger ? distances(twist, orientedSlice, 7920, all) : null,
@@ -310,16 +351,15 @@ function compact(sequence) {
   }
   return out;
 }
-
 function solve(facelets, tables, options = {}) {
   const {twist, flip, slice, cp, ep, sp, twistSlice, flipSlice, twistFlip,
     cornerSlice, edgeSlice, twistOrientedSlice, sliceOrientation,
-    cornerEdgeGroup, edgeCornerGroup, edgeGroup, cornerGroup} = tables;
+    cornerEdgeGroup, edgeCornerGroup, edgeGroup, cornerGroup, sphere} = tables;
   const phase1 = new Int8Array(24);
   const phase2 = new Int8Array(24);
   const workCube = Array.from({length: 24}, () => ({cp: [], co: [], ep: [], eo: []}));
   let best = null, initial = null, root, decodePath, suffix, allowance;
-  let nodes = 0;
+  let nodes = 0, finishLength = 0;
   const axes = options.axes ?? 3;
   const target = options.target ?? 14;
   let end = target;
@@ -333,7 +373,24 @@ function solve(facelets, tables, options = {}) {
     if (--allowance < 0 || cornerSlice[c*24+s] > left || edgeSlice[e*24+s] > left) return false;
     if (cornerEdgeGroup && (cornerEdgeGroup[c*70+edgeGroup[e]] > left ||
         edgeCornerGroup[e*70+cornerGroup[c]] > left)) return false;
-    if (left === 0) return c === 0 && e === 0 && s === 0;
+    if (left === 0) {
+      finishLength = ply;
+      return c === 0 && e === 0 && s === 0;
+    }
+    if (sphere && left <= sphere.radius) {
+      let step = sphere.find(c,e,s);
+      if (!step || (step >>> 4) > left) return false;
+      while (step >>> 4) {
+        const m = restricted[(step & 15)-1];
+        phase2[ply++] = m;
+        c = cp[18*c+m];
+        e = ep[18*e+m];
+        s = sp[18*s+m];
+        step = sphere.find(c,e,s);
+      }
+      finishLength = ply;
+      return true;
+    }
     for (const m of (ply ? nextRestricted : nextBoundary)[prev]) {
       phase2[ply] = m;
       if (finish(cp[c*18+m], ep[e*18+m], sp[s*18+m], left-1, Math.floor(m/3), ply+1))
@@ -355,7 +412,7 @@ function solve(facelets, tables, options = {}) {
     for (let depth = lower; depth <= Math.min(18, upper) && allowance > 0; depth++) {
       if (!finish(c, e, s, depth, prev, 0)) continue;
       const candidate = compact(decodePath([...phase1.slice(0, ply),
-        ...phase2.slice(0, depth), ...suffix]));
+        ...phase2.slice(0, finishLength), ...suffix]));
       if (!best || candidate.length < best.length) {
         best = candidate;
         initial ??= candidate.length;
@@ -421,10 +478,10 @@ function solve(facelets, tables, options = {}) {
     probe(first, depth, 150_000);
   end = target;
 
-  const quota = options.quota ?? 180_000;
-  const limit = nodes + (options.limit ?? 14_000_000);
+  const quota = options.quota ?? 270_000;
+  const limit = nodes + (options.limit ?? 18_000_000);
   const improving = () => best.length > end && nodes < limit;
-  for (let depth = 0; depth <= (options.depth ?? 13) && improving(); depth++) {
+  for (let depth = 0; depth <= (options.depth ?? 16) && improving(); depth++) {
     for (const view of views) {
       probe(view, depth, Math.min(quota, limit - nodes));
       if (!improving()) break;
